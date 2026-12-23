@@ -71,6 +71,13 @@ description: 学术论文搜索、全文阅读、PDF 下载入 Knowledge（RAG�
     (b) _zhihuiya_call 剥开 mcp 客户端的嵌套 ExceptionGroup（"unhandled errors in a
     TaskGroup"），露出真实错误（如 apikey auth error! / Insufficient balance），
     脱敏规则不变。文献端点 search_literature 此前已迁 text+type 形态，未变。
+  · v2.9.18：neon 模型复核修复（v2.9.17 的 follow-up）——(a) _patsnap_map_patent
+    的 pn 兼容分支按实测形态（字符串列表）取首元素，patent_number 恒为字符串，
+    避免下游 read_patent .strip() AttributeError；(b) read_patent 对上游非 dict
+    异常返回做类型防御；docstring 注明 patent_number 须含 kind code（裸号上游
+    返回 PATENT_NOT_FOUND）；(c) _unwrap_taskgroup 对 exceptions 非序列的自定义
+    异常安全退出；(d) _zhihuiya_call 两处 raise 补 from None，截断异常链防
+    未脱敏 __context__ 泄露；(e) 模块 docstring/README 残留"法律状态"旧描述清理。
   【web 搜索兜底】源出现连接/超时错误时自动触发，tavily 主 → firecrawl 备，
   域名限定动态映射自失败源（如 arxiv 失败只补 arxiv.org）。配 tavily_base_url /
   firecrawl_base_url 启用，返回含 fallback_domains/fallback_limit 字段。
@@ -84,10 +91,10 @@ description: 学术论文搜索、全文阅读、PDF 下载入 Knowledge（RAG�
   2. read_paper(source, paper_id, pdf_url) → 读全文（pdf_url 作 fallback，建议总传）
   3. download_paper_to_knowledge(...)      → PDF 下载并加入 Knowledge 知识库
   4. search_patents(query)     → 智慧芽专利语义检索（需配 zhihuiya_apikey）
-  5. read_patent(patent_number) → 读专利全文 markdown（权利要求+说明书+法律状态）
+  5. read_patent(patent_number) → 读专利全文 markdown（权利要求+说明书）
 author: openags-bridge
 requirements: requests, pymupdf, anyio
-version: 2.9.17
+version: 2.9.18
 license: MIT
 """
 
@@ -563,7 +570,7 @@ class Tools:
         try:
             result = await asyncio.wait_for(_run(), timeout=timeout)
         except asyncio.TimeoutError:
-            raise RuntimeError(f"智慧芽 {tool_name} 调用超时 ({timeout}s)")
+            raise RuntimeError(f"智慧芽 {tool_name} 调用超时 ({timeout}s)") from None
         except Exception as e:
             # mcp 客户端把传输/握手错误埋在嵌套 ExceptionGroup 里（"unhandled
             # errors in a TaskGroup"），真实原因（如 apikey auth error!）在两层
@@ -573,9 +580,11 @@ class Tools:
                 cause = str(inner)
             else:
                 cause = f"{type(inner).__name__}: {inner}"
+            # from None：截断异常链，避免未脱敏的原始异常（__context__）被日志
+            # 框架随 traceback 打出泄露 apikey（neon 复核建议#1）。
             raise RuntimeError(
                 f"智慧芽 {tool_name} 连接失败: {self._redact_zhihuiya_key(cause)}"
-            )
+            ) from None
 
         # mcp 2.x renamed this field to snake_case (is_error); 1.x used the
         # camelCase isError, which on 2.x survives only as a constructor/wire
@@ -611,13 +620,18 @@ class Tools:
 
         智慧芽握手失败（key 无效、端点鉴权变更）时，streamablehttp 客户端抛的是
         嵌套 ExceptionGroup：str() 只有 "unhandled errors in a TaskGroup (N
-        sub-exceptions)"，真实原因埋在下面。只剥「单分支」的组：多分支组说明有
-        多个并行失败，保留原样反而信息更全。带环保护。
+        sub-exceptions)"，真实原因埋在下面。只剥「单分支」的组；多分支组的
+        str() 同样不含子异常详情，保留原样返回该组本身。带环保护；
+        exceptions 属性非 list/tuple 时安全退出（防自定义异常触发 TypeError
+        覆盖原异常，neon 复核 minor#4）。
         """
         seen = set()
         while hasattr(exc, "exceptions") and id(exc) not in seen:
             seen.add(id(exc))
-            subs = [s for s in exc.exceptions if s is not None]
+            group = getattr(exc, "exceptions", None)
+            if not isinstance(group, (list, tuple)):
+                break
+            subs = [s for s in group if s is not None]
             if len(subs) != 1:
                 break
             exc = subs[0]
@@ -668,17 +682,27 @@ class Tools:
     def _patsnap_map_patent(doc: dict) -> dict:
         """search_patent 的 data.docs[] 项 -> 统一专利条目。
 
-        上游 v3 重构后字段名未实测锁定（余额门槛），对常见新旧形态做防御性兼容：
-        patent_number/pn、title 纯 str 或 list、assignees/assignee、inventors/inventor。"""
+        字段形态已用真实账户实测锁定：patent_number 为带 kind code 的字符串；
+        pn 为字符串列表（同族号码）。兼容分支防御 patent_number 缺失时回落到
+        pn 首元素，title 纯 str 或 list、assignees/assignee、inventors/inventor。"""
         def _join(v):
             if isinstance(v, list):
-                return "; ".join(str(x) for x in v if x)
+                return "; ".join(str(x).strip() for x in v if x and str(x).strip())
             return str(v).strip() if v else ""
         title = doc.get("title")
         if isinstance(title, list):
             title = "; ".join(str(x).strip() for x in title if x and str(x).strip())
+        # patent_number 恒为字符串：缺失时回落 pn（上游为字符串列表）首元素，
+        # 否则下游 read_patent 的 .strip() 会 AttributeError（neon 复核 major#1）。
+        pn = doc.get("patent_number") or ""
+        if not pn:
+            raw = doc.get("pn")
+            if isinstance(raw, list):
+                pn = next((str(x).strip() for x in raw if x and str(x).strip()), "")
+            elif raw:
+                pn = str(raw).strip()
         return {
-            "patent_number": doc.get("patent_number") or doc.get("pn") or "",
+            "patent_number": pn,
             "title": (title or "").strip() if isinstance(title, str) else "",
             "ipc": doc.get("ipc") or "",
             "legal_status": doc.get("legal_status") or "",
@@ -3596,10 +3620,12 @@ class Tools:
         __user__={},
     ) -> str:
         """
-        阅读专利全文（智慧芽 fetch_patent，markdown：著录项+权利要求+说明书）。
+         阅读专利全文（智慧芽 fetch_patent，markdown：著录项+权利要求+说明书）。
+         注意 patent_number 必须含 kind code（如 US11530424B1）——裸公开号
+         （如 US11530424）上游会返回 PATENT_NOT_FOUND。
         - 需在 Valves 配 zhihuiya_apikey 才启用
         - 用 search_patents 先拿到 patent_number（公开号，如 US11530424B1）
-        :param patent_number: 专利公开号（pn）
+         :param patent_number: 专利公开号（pn，须含 kind code，如 US11530424B1）
         :param max_chars: 最大返回字符数（默认25000，专利文档很大会截断）
         """
         zh_enabled, zh_key = self._zhihuiya_enabled_key(__user__)
@@ -3630,9 +3656,14 @@ class Tools:
                 {"error": f"专利获取失败: {self._redact_zhihuiya_key(e)}"},
                 ensure_ascii=False,
             )
-        # v3.1 约定：markdown 形态只回 response.markdown；兼容顶层 markdown 的宽松形态。
-        md = ((resp or {}).get("response") or {}).get("markdown") \
-            or (resp or {}).get("markdown") or ""
+         # v3.1 约定：markdown 形态只回 response.markdown；兼容顶层 markdown 的宽松
+         # 形态。上游异常返回可能是非 dict（列表/裸字符串），先做类型防御，避免
+         # .get 抛 AttributeError 逃出本函数（neon 复核 minor#1）。
+        if not isinstance(resp, dict):
+            resp = {}
+        inner_resp = resp.get("response")
+        md = (inner_resp.get("markdown") if isinstance(inner_resp, dict) else "") \
+            or resp.get("markdown") or ""
         if not md:
             return json.dumps(
                 {"error": f"未获取到专利 {patent_number} 的内容"}, ensure_ascii=False

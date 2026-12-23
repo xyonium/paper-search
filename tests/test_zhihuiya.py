@@ -1107,20 +1107,41 @@ async def test_search_patents_balance_error_surfaced():
 
 
 def test_patsnap_map_patent_tolerates_new_field_shapes():
-    """新 search_patent 返回结构未实测（余额门槛）：mapper 对常见新形态做防御性兼容。"""
+    """search_patent 返回结构已实测锁定：pn 为字符串列表、title 纯字符串、
+    assignees/inventors 为列表。mapper 对缺失/新旧形态做防御性兼容。"""
     doc = {
-        "pn": "US11530424B1",
+        "pn": ["US11530424B1", "US11530424"],
         "title": ["CRISPR-Cas systems"],
         "assignee": ["UNIV A"],
         "inventor": ["DOE, J."],
         "cited_count": 7,
     }
     out = Tools._patsnap_map_patent(doc)
+    # patent_number 缺失 → 回落 pn（实测为字符串列表）首元素，输出恒为字符串
     assert out["patent_number"] == "US11530424B1"
     assert out["title"] == "CRISPR-Cas systems"
     assert out["assignees"] == "UNIV A"
     assert out["inventors"] == "DOE, J."
     assert out["cited_count"] == 7
+    # patent_number 优先；pn 为纯字符串的历史形态也兼容
+    out2 = Tools._patsnap_map_patent({"patent_number": "US1", "pn": "IGNORED"})
+    assert out2["patent_number"] == "US1"
+    out3 = Tools._patsnap_map_patent({"pn": "WO2020000000A1"})
+    assert out3["patent_number"] == "WO2020000000A1"
+
+
+@pytest.mark.asyncio
+async def test_read_patent_non_dict_resp_returns_error_not_raise():
+    """上游异常返回非 dict（列表/裸字符串）时返回错误 JSON，不得抛 AttributeError。"""
+    t = Tools()
+    t.valves = Tools.Valves(zhihuiya_apikey="k")
+
+    async def fake_call(tool_name, args, key, timeout=30, url=None):
+        return ["not", "a", "dict"]
+
+    t._zhihuiya_call = fake_call
+    out = json.loads(await t.read_patent("US1", __user__=_user()))
+    assert "error" in out
 
 
 @pytest.mark.asyncio
@@ -1158,3 +1179,19 @@ async def test_read_patent_markdown_falls_back_to_top_level_field():
     t._zhihuiya_call = fake_call
     out = await t.read_patent("US1", __user__=_user())
     assert out == "# M"
+
+
+class _WeirdException(Exception):
+    """自定义异常：exceptions 属性非序列（neon 复核 minor#4 防御）。"""
+
+    @property
+    def exceptions(self):
+        return None
+
+
+def test_unwrap_taskgroup_tolerates_non_sequence_exceptions():
+    weird = _WeirdException("boom")
+    assert Tools._unwrap_taskgroup(weird) is weird
+    # 单元素元组形态也能正常剥开
+    eg = ExceptionGroup("g", (ValueError("inner"),))
+    assert isinstance(Tools._unwrap_taskgroup(eg), ValueError)
