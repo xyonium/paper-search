@@ -1031,3 +1031,4 @@ async def test_read_paper_crossref_doi_uses_unpaywall_then_web():
     monkey.undo()
     assert seen["url"].endswith("/pdf")  # 抓的是 OA 链接而非 doi.org
     assert out.startswith("[经 firecrawl 网页抓取 OA 全文")
+
