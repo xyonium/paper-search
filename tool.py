@@ -64,6 +64,13 @@ description: 学术论文搜索、全文阅读、PDF 下载入 Knowledge（RAG�
     (c) 202 非 JSON 直接报错，不再伪装成"待登录但没链接"；(d) 只有 ReadTimeout 才断言
     login_token 已作废，连接类错误不误报；(e) _SzlibLoginRequired.__str__ 去掉内嵌 token 的
     verify url（防日志泄露）；(f) 后端非 dict 返回与 notes 合并两处丢 login_required 的边界修复。
+  · v2.9.17：智慧芽上游 v3 接口迁移——(a) 专利端点重构后 patsnap_search/patsnap_fetch
+    已删除：search_patents 改调 search_patent（semantic_query，去掉 source 参数），
+    read_patent 改调 fetch_patent（patent_id+format=markdown，从 response.markdown 取正文），
+    _patsnap_map_patent 对新旧字段形态做防御性兼容（pn/title list/assignee）；
+    (b) _zhihuiya_call 剥开 mcp 客户端的嵌套 ExceptionGroup（"unhandled errors in a
+    TaskGroup"），露出真实错误（如 apikey auth error! / Insufficient balance），
+    脱敏规则不变。文献端点 search_literature 此前已迁 text+type 形态，未变。
   【web 搜索兜底】源出现连接/超时错误时自动触发，tavily 主 → firecrawl 备，
   域名限定动态映射自失败源（如 arxiv 失败只补 arxiv.org）。配 tavily_base_url /
   firecrawl_base_url 启用，返回含 fallback_domains/fallback_limit 字段。
@@ -80,7 +87,7 @@ description: 学术论文搜索、全文阅读、PDF 下载入 Knowledge（RAG�
   5. read_patent(patent_number) → 读专利全文 markdown（权利要求+说明书+法律状态）
 author: openags-bridge
 requirements: requests, pymupdf, anyio
-version: 2.9.16
+version: 2.9.17
 license: MIT
 """
 
@@ -558,8 +565,16 @@ class Tools:
         except asyncio.TimeoutError:
             raise RuntimeError(f"智慧芽 {tool_name} 调用超时 ({timeout}s)")
         except Exception as e:
+            # mcp 客户端把传输/握手错误埋在嵌套 ExceptionGroup 里（"unhandled
+            # errors in a TaskGroup"），真实原因（如 apikey auth error!）在两层
+            # 之下——必须剥开，否则错误无信息、管理员无法排查（LESSONS #7）。
+            inner = self._unwrap_taskgroup(e)
+            if inner is e:
+                cause = str(inner)
+            else:
+                cause = f"{type(inner).__name__}: {inner}"
             raise RuntimeError(
-                f"智慧芽 {tool_name} 连接失败: {self._redact_zhihuiya_key(e)}"
+                f"智慧芽 {tool_name} 连接失败: {self._redact_zhihuiya_key(cause)}"
             )
 
         # mcp 2.x renamed this field to snake_case (is_error); 1.x used the
@@ -589,6 +604,24 @@ class Tools:
         """错误信息脱敏：避免 httpx 把带 apikey 的 URL 拼进异常导致凭据泄露。"""
         import re
         return re.sub(r"apikey=[^&\s]+", "apikey=***", str(text))
+
+    @staticmethod
+    def _unwrap_taskgroup(exc: BaseException) -> BaseException:
+        """剥开 mcp/anyio 的 ExceptionGroup 包装，返回最内层真实异常。
+
+        智慧芽握手失败（key 无效、端点鉴权变更）时，streamablehttp 客户端抛的是
+        嵌套 ExceptionGroup：str() 只有 "unhandled errors in a TaskGroup (N
+        sub-exceptions)"，真实原因埋在下面。只剥「单分支」的组：多分支组说明有
+        多个并行失败，保留原样反而信息更全。带环保护。
+        """
+        seen = set()
+        while hasattr(exc, "exceptions") and id(exc) not in seen:
+            seen.add(id(exc))
+            subs = [s for s in exc.exceptions if s is not None]
+            if len(subs) != 1:
+                break
+            exc = subs[0]
+        return exc
 
     @staticmethod
     def _zhihuiya_text_list(field) -> str:
@@ -633,21 +666,27 @@ class Tools:
 
     @staticmethod
     def _patsnap_map_patent(doc: dict) -> dict:
-        """patsnap_search 的 data.docs[] 项 -> 统一专利条目。"""
+        """search_patent 的 data.docs[] 项 -> 统一专利条目。
+
+        上游 v3 重构后字段名未实测锁定（余额门槛），对常见新旧形态做防御性兼容：
+        patent_number/pn、title 纯 str 或 list、assignees/assignee、inventors/inventor。"""
         def _join(v):
             if isinstance(v, list):
                 return "; ".join(str(x) for x in v if x)
-            return str(v) if v else ""
+            return str(v).strip() if v else ""
+        title = doc.get("title")
+        if isinstance(title, list):
+            title = "; ".join(str(x).strip() for x in title if x and str(x).strip())
         return {
-            "patent_number": doc.get("patent_number") or "",
-            "title": (doc.get("title") or "").strip(),
+            "patent_number": doc.get("patent_number") or doc.get("pn") or "",
+            "title": (title or "").strip() if isinstance(title, str) else "",
             "ipc": doc.get("ipc") or "",
             "legal_status": doc.get("legal_status") or "",
             "application_date": str(doc.get("application_date") or ""),
             "publication_date": str(doc.get("publication_date") or ""),
             "cited_count": doc.get("cited_count", 0) or 0,
-            "assignees": _join(doc.get("assignees")),
-            "inventors": _join(doc.get("inventors")),
+            "assignees": _join(doc.get("assignees") or doc.get("assignee")),
+            "inventors": _join(doc.get("inventors") or doc.get("inventor")),
             "jurisdiction": doc.get("jurisdiction") or "",
             "url": doc.get("url") or "",
             "view_url": doc.get("view_url") or "",
@@ -3498,7 +3537,7 @@ class Tools:
         __user__={},
     ) -> str:
         """
-        检索专利（智慧芽 patsnap，语义检索）。返回 patent_number/title/ipc/legal_status/
+        检索专利（智慧芽 search_patent，语义检索）。返回 patent_number/title/ipc/legal_status/
         application_date/publication_date/cited_count/assignees/inventors/jurisdiction/url。
         - 需在 Valves 配 zhihuiya_apikey（管理员或个人）才启用，否则返回错误 JSON
         - 读专利全文用 read_patent(patent_number)
@@ -3517,10 +3556,11 @@ class Tools:
             limit = max(1, min(int(limit), 100))
         except (TypeError, ValueError):
             limit = 10
+        # 上游 v3 重构：patsnap_search 已删除，语义检索走 search_patent
+        # （source 参数不复存在，语料由端点本身决定）。
         args = {
             "semantic_query": query,
             "search_strategy": ["semantic"],
-            "source": "patent",
             "limit": limit,
             "sort": sort or "relevance",
         }
@@ -3528,7 +3568,7 @@ class Tools:
             args["filters"] = filters
         try:
             resp = await self._zhihuiya_call(
-                "patsnap_search", args, zh_key, url=self._PATSNAP_MCP_URL
+                "search_patent", args, zh_key, url=self._PATSNAP_MCP_URL
             )
         except Exception as e:
             return json.dumps(
@@ -3556,7 +3596,7 @@ class Tools:
         __user__={},
     ) -> str:
         """
-        阅读专利全文（智慧芽 patsnap_fetch，markdown：著录项+权利要求+说明书+法律状态）。
+        阅读专利全文（智慧芽 fetch_patent，markdown：著录项+权利要求+说明书）。
         - 需在 Valves 配 zhihuiya_apikey 才启用
         - 用 search_patents 先拿到 patent_number（公开号，如 US11530424B1）
         :param patent_number: 专利公开号（pn）
@@ -3576,13 +3616,11 @@ class Tools:
         except (TypeError, ValueError):
             max_chars = 25000
         try:
+            # 上游 v3 重构：patsnap_fetch 已删除，全文走 fetch_patent
+            # （markdown 形态直接组装好著录项+权利要求+说明书）。
             resp = await self._zhihuiya_call(
-                "patsnap_fetch",
-                {
-                    "keys": [patent_number.strip()],
-                    "key_type": "pn",
-                    "module": ["basic", "legal"],
-                },
+                "fetch_patent",
+                {"patent_id": patent_number.strip(), "format": "markdown"},
                 zh_key,
                 timeout=60,
                 url=self._PATSNAP_MCP_URL,
@@ -3592,9 +3630,9 @@ class Tools:
                 {"error": f"专利获取失败: {self._redact_zhihuiya_key(e)}"},
                 ensure_ascii=False,
             )
-        results = (resp or {}).get("results") or []
-        first = results[0] if results and isinstance(results[0], dict) else {}
-        md = first.get("markdown", "") or ""
+        # v3.1 约定：markdown 形态只回 response.markdown；兼容顶层 markdown 的宽松形态。
+        md = ((resp or {}).get("response") or {}).get("markdown") \
+            or (resp or {}).get("markdown") or ""
         if not md:
             return json.dumps(
                 {"error": f"未获取到专利 {patent_number} 的内容"}, ensure_ascii=False

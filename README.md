@@ -94,7 +94,7 @@
 | Platform | Search | Read Tool | Notes |
 |---|---|---|---|
 | **zhihuiya (智慧芽)** | ✅ `search_literature` | ⚠️ metadata via `literature_bibliography` | Scientific-literature MCP, direct streamable-http. Enabled when `zhihuiya_apikey` (admin or user) is non-empty; skipped silently when no key |
-| **patsnap (智慧芽专利)** | ✅ `patsnap_search` | ✅ full text via `patsnap_fetch` | Patent MCP (same key as zhihuiya). `read_patent` returns **claims + description + legal status** as Markdown |
+| **patsnap (智慧芽专利)** | ✅ `search_patent` | ✅ full text via `fetch_patent` | Patent MCP (same key as zhihuiya). `read_patent` returns **claims + description** as Markdown (legal status via search_patents' `legal_status` field) |
 | **IEEE Xplore** | ✅ REST API | ⚠️ pdf_url (OA only) | Direct REST API. Enabled when `ieee_apikey` is non-empty; skipped silently when no key. Metadata-level (abstract+bibliographic); OA papers have pdf_url |
 | **Google Scholar (fallback chain)** | ✅ firecrawl → tavily → Apify actor | ❌ (use url) | Tier 1: `firecrawl_base_url` (e.g. mcpo → official firecrawl cloud) — scrapes the Scholar result page via stealth cloud egress, parses titles/authors/year/citations/PDF links from markdown. Tier 2: `tavily_base_url` — `/extract` with `extract_depth=advanced` (basic only returns bare titles). Tier 3: `apify_rotator_base_url` — the `johnvc/google-scholar-api` actor through the rotator's key pool (PAY_PER_EVENT; free tier works with reduced counts). None configured → scholar stays on the backend (anti-bot prone) |
 

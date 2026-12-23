@@ -27,8 +27,8 @@ This repository integrates multi-source academic paper searching, reading, and d
                  │                        ──► PDF Direct Fallback
                  │
                  ├── search_patents() ──► patsnap MCP 直连 (streamable-http, 同 zhihuiya key)
-                 │                         patsnap_search (source=patent, 语义检索)
-                 ├── read_patent()    ──► patsnap_fetch → 权利要求+说明书+法律状态 (Markdown)
+                 │                         search_patent (semantic_query, v3 重构后替代 patsnap_search)
+                 ├── read_patent()    ──► fetch_patent → 权利要求+说明书 (Markdown)
                  │
                  └── download_paper_to_knowledge()
                           │
@@ -200,7 +200,7 @@ Unpaywall 查 OA 直链（有 DOI 时）→ 是PDF下载 / 非PDF落地页则网
 | Platform | Search | Read Tool | Native Download | Notes |
 |---|---|---|---|---|
 | **zhihuiya (智慧芽)** | ✅ `search_literature` | ⚠️ `literature_bibliography` (abstract+著录) | ❌ | 科学文献 MCP，tool.py 经 `streamablehttp_client` 直连。需 `Valves/UserValves.zhihuiya_apikey` 非空且 `zhihuiya_enabled` 才启用；search=search_literature+批量 literature_bibliography(补 abstract)；全文靠 doi 走 OA fallback 链 |
-| **patsnap (智慧芽专利)** | ✅ `patsnap_search` | ✅ `patsnap_fetch` (全文 Markdown) | ❌ | 专利 MCP（同公司同 key）。独立工具 `search_patents`/`read_patent`（不并入 search_papers）。`read_patent` 返回**权利要求+说明书+法律状态**（默认 `module=['basic','legal']`），截断到 max_chars |
+| **patsnap (智慧芽专利)** | ✅ `search_patent` | ✅ `fetch_patent` (全文 Markdown) | ❌ | 专利 MCP（同公司同 key）。独立工具 `search_patents`/`read_patent`（不并入 search_papers）。上游 v3 重构后 `patsnap_search`/`patsnap_fetch` 已删除（v2.9.17 迁移）；`read_patent` 返回**权利要求+说明书**，截断到 max_chars |
 
 ### 非默认源（按"是否支持关键词搜索"区分）
 

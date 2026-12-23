@@ -385,7 +385,7 @@ async def test_zhihuiya_call_uses_custom_url():
          patch.object(tool_mod, "ClientSession") as m_sess:
         m_sess.return_value.__aenter__ = AsyncMock(return_value=session)
         m_sess.return_value.__aexit__ = AsyncMock(return_value=False)
-        await t._zhihuiya_call("patsnap_search", {"source": "patent"}, "KEY9",
+        await t._zhihuiya_call("search_patent", {"semantic_query": "x"}, "KEY9",
                                url=Tools._PATSNAP_MCP_URL)
 
     assert captured["url"] == "https://connect.zhihuiya.com/2b0355/logic-mcp?apikey=KEY9"
@@ -426,58 +426,11 @@ def test_patsnap_map_patent_missing_fields():
 
 
 @pytest.mark.asyncio
-async def test_search_patents_returns_mapped():
-    t = Tools()
-    t.valves = Tools.Valves(zhihuiya_apikey="k")
-    resp = {"status": "success",
-            "data": {"total_hits": 100, "returned_count": 1, "docs": [
-                {"patent_number": "US1", "title": "T", "legal_status": "active",
-                 "application_date": 20200101, "assignees": ["A"], "cited_count": 2}]}}
-
-    async def fake_call(tool_name, args, key, timeout=30, url=None):
-        assert tool_name == "patsnap_search"
-        assert args["source"] == "patent"
-        assert args["search_strategy"] == ["semantic"]
-        assert url == Tools._PATSNAP_MCP_URL
-        return resp
-
-    t._zhihuiya_call = fake_call
-    out = json.loads(await t.search_patents("CRISPR", limit=5, __user__=_user()))
-    assert out["total_hits"] == 100
-    assert out["patents"][0]["patent_number"] == "US1"
-    assert out["patents"][0]["assignees"] == "A"
-
-
-@pytest.mark.asyncio
 async def test_search_patents_disabled_no_key():
     t = Tools()
     t.valves = Tools.Valves()  # 无 key
     out = json.loads(await t.search_patents("x", __user__=_user()))
     assert "error" in out
-
-
-@pytest.mark.asyncio
-async def test_read_patent_returns_markdown_truncated():
-    t = Tools()
-    t.valves = Tools.Valves(zhihuiya_apikey="k")
-    big_md = "# Patent Details\n" + ("x" * 30000)
-    resp = {"total": 1, "success_count": 1,
-            "results": [{"key": "US1", "markdown": big_md}]}
-    seen = {}
-
-    async def fake_call(tool_name, args, key, timeout=30, url=None):
-        seen.update(args)
-        assert tool_name == "patsnap_fetch"
-        assert url == Tools._PATSNAP_MCP_URL
-        return resp
-
-    t._zhihuiya_call = fake_call
-    out = await t.read_patent("US1", max_chars=1000, __user__=_user())
-    assert seen["keys"] == ["US1"]
-    assert seen["key_type"] == "pn"
-    assert seen["module"] == ["basic", "legal"]
-    assert out.startswith("# Patent Details")
-    assert len(out) <= 1100 and "截断" in out
 
 
 @pytest.mark.asyncio
@@ -1032,3 +985,176 @@ async def test_read_paper_crossref_doi_uses_unpaywall_then_web():
     assert seen["url"].endswith("/pdf")  # 抓的是 OA 链接而非 doi.org
     assert out.startswith("[经 firecrawl 网页抓取 OA 全文")
 
+
+# ---------- v2.9.17：上游 v3 接口迁移（search_patent/fetch_patent）+ 错误解包 ----------
+
+def _taskgroup_of(exc: BaseException) -> BaseException:
+    """构造与 mcp 客户端一致的嵌套 ExceptionGroup 包装（模拟线上真实形态）。"""
+    return ExceptionGroup("unhandled errors in a TaskGroup", [
+        ExceptionGroup("unhandled errors in a TaskGroup", [exc])
+    ])
+
+
+@pytest.mark.asyncio
+async def test_zhihuiya_call_unwraps_taskgroup_to_real_error():
+    """鉴权失败时 mcp 客户端抛嵌套 ExceptionGroup；错误信息必须露出真实原因
+    （apikey auth error!），而不是无信息的 "unhandled errors in a TaskGroup"。"""
+    t = Tools()
+    with patch.object(tool_mod, "streamablehttp_client") as m_client:
+        m_client.side_effect = _taskgroup_of(RuntimeError("apikey auth error!"))
+        with pytest.raises(RuntimeError) as exc:
+            await t._zhihuiya_call("search_literature", {"text": "x"}, "k")
+    msg = str(exc.value)
+    assert "apikey auth error!" in msg
+    assert "unhandled errors in a TaskGroup" not in msg
+
+
+@pytest.mark.asyncio
+async def test_zhihuiya_call_unwrap_adds_inner_exception_type():
+    """解包后错误必须带因（LESSONS #7）：内层异常类型名要出现在消息里。"""
+    t = Tools()
+    with patch.object(tool_mod, "streamablehttp_client") as m_client:
+        m_client.side_effect = _taskgroup_of(ValueError("some inner cause"))
+        with pytest.raises(RuntimeError) as exc:
+            await t._zhihuiya_call("patsnap_x", {}, "k")
+    msg = str(exc.value)
+    assert "ValueError" in msg and "some inner cause" in msg
+
+
+@pytest.mark.asyncio
+async def test_zhihuiya_call_plain_error_not_double_wrapped():
+    """普通异常（无 ExceptionGroup 包装）保持原样，不出现重复的异常类型前缀。"""
+    t = Tools()
+    with patch.object(tool_mod, "streamablehttp_client") as m_client:
+        m_client.side_effect = RuntimeError("httpx.ConnectError: connection refused")
+        with pytest.raises(RuntimeError) as exc:
+            await t._zhihuiya_call("search_literature", {"text": "x"}, "k")
+    msg = str(exc.value)
+    assert "connection refused" in msg
+    assert "RuntimeError: RuntimeError" not in msg
+
+
+@pytest.mark.asyncio
+async def test_zhihuiya_call_unwrapped_error_still_redacts_key():
+    """解包路径不能绕过脱敏（LESSONS #97：脱敏先于截断）。"""
+    t = Tools()
+    with patch.object(tool_mod, "streamablehttp_client") as m_client:
+        m_client.side_effect = _taskgroup_of(
+            RuntimeError("apikey auth error! url=https://connect.zhihuiya.com/eba075/mcp?apikey=secret123"))
+        with pytest.raises(RuntimeError) as exc:
+            await t._zhihuiya_call("search_literature", {"text": "x"}, "secret123")
+    msg = str(exc.value)
+    assert "apikey=***" in msg
+    assert "secret123" not in msg
+
+
+@pytest.mark.asyncio
+async def test_search_patents_uses_new_tool_and_args():
+    """上游已删除 patsnap_search：必须调 search_patent，且不再传 source 参数。"""
+    t = Tools()
+    t.valves = Tools.Valves(zhihuiya_apikey="k")
+    resp = {"status": "success",
+            "data": {"total_hits": 100, "returned_count": 1, "docs": [
+                {"patent_number": "US1", "title": "T", "legal_status": "active",
+                 "application_date": 20200101, "assignees": ["A"], "cited_count": 2}]}}
+    seen = {}
+
+    async def fake_call(tool_name, args, key, timeout=30, url=None):
+        seen.update(tool=tool_name, args=dict(args), url=url)
+        return resp
+
+    t._zhihuiya_call = fake_call
+    out = json.loads(await t.search_patents("CRISPR", limit=5, __user__=_user()))
+    assert seen["tool"] == "search_patent"
+    assert "source" not in seen["args"]
+    assert seen["args"]["semantic_query"] == "CRISPR"
+    assert seen["args"]["limit"] == 5
+    assert seen["url"] == Tools._PATSNAP_MCP_URL
+    assert out["total_hits"] == 100
+    assert out["patents"][0]["patent_number"] == "US1"
+
+
+@pytest.mark.asyncio
+async def test_search_patents_passes_sort_and_filters():
+    t = Tools()
+    t.valves = Tools.Valves(zhihuiya_apikey="k")
+    seen = {}
+
+    async def fake_call(tool_name, args, key, timeout=30, url=None):
+        seen.update(args=dict(args))
+        return {"data": {"docs": []}}
+
+    t._zhihuiya_call = fake_call
+    await t.search_patents("q", sort="-publication", filters={"jurisdiction": ["US"]},
+                           __user__=_user())
+    assert seen["args"]["sort"] == "-publication"
+    assert seen["args"]["filters"] == {"jurisdiction": ["US"]}
+
+
+@pytest.mark.asyncio
+async def test_search_patents_balance_error_surfaced():
+    """余额不足必须原样露出（管理员排查依据），不能被吞成泛化错误。"""
+    t = Tools()
+    t.valves = Tools.Valves(zhihuiya_apikey="k")
+
+    async def fake_call(tool_name, args, key, timeout=30, url=None):
+        raise RuntimeError("智慧芽 search_patent 返回错误: Insufficient balance, call failed!")
+
+    t._zhihuiya_call = fake_call
+    out = json.loads(await t.search_patents("q", __user__=_user()))
+    assert "error" in out
+    assert "Insufficient balance" in out["error"]
+
+
+def test_patsnap_map_patent_tolerates_new_field_shapes():
+    """新 search_patent 返回结构未实测（余额门槛）：mapper 对常见新形态做防御性兼容。"""
+    doc = {
+        "pn": "US11530424B1",
+        "title": ["CRISPR-Cas systems"],
+        "assignee": ["UNIV A"],
+        "inventor": ["DOE, J."],
+        "cited_count": 7,
+    }
+    out = Tools._patsnap_map_patent(doc)
+    assert out["patent_number"] == "US11530424B1"
+    assert out["title"] == "CRISPR-Cas systems"
+    assert out["assignees"] == "UNIV A"
+    assert out["inventors"] == "DOE, J."
+    assert out["cited_count"] == 7
+
+
+@pytest.mark.asyncio
+async def test_read_patent_uses_fetch_patent_markdown():
+    """上游已删除 patsnap_fetch：必须调 fetch_patent（markdown），并从 response.markdown 取正文。"""
+    t = Tools()
+    t.valves = Tools.Valves(zhihuiya_apikey="k")
+    big_md = "# Patent Details\n" + ("x" * 30000)
+    resp = {"response": {"markdown": big_md}}
+    seen = {}
+
+    async def fake_call(tool_name, args, key, timeout=30, url=None):
+        seen.update(tool=tool_name, args=dict(args))
+        assert url == Tools._PATSNAP_MCP_URL
+        return resp
+
+    t._zhihuiya_call = fake_call
+    out = await t.read_patent("US11530424B1", max_chars=1000, __user__=_user())
+    assert seen["tool"] == "fetch_patent"
+    assert seen["args"]["patent_id"] == "US11530424B1"
+    assert seen["args"]["format"] == "markdown"
+    assert out.startswith("# Patent Details")
+    assert len(out) <= 1100 and "截断" in out
+
+
+@pytest.mark.asyncio
+async def test_read_patent_markdown_falls_back_to_top_level_field():
+    """兼容 markdown 在顶层/其他嵌套位置的历史形态。"""
+    t = Tools()
+    t.valves = Tools.Valves(zhihuiya_apikey="k")
+
+    async def fake_call(tool_name, args, key, timeout=30, url=None):
+        return {"markdown": "# M"}
+
+    t._zhihuiya_call = fake_call
+    out = await t.read_patent("US1", __user__=_user())
+    assert out == "# M"
